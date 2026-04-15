@@ -1408,6 +1408,111 @@ COMMENT ON COLUMN public.import_jobs.status IS 'State machine: queued -> running
 COMMENT ON COLUMN public.import_jobs.checkpoint_row IS 'Last successfully processed row for resume after failure';
 
 -- ============================================
+-- 2.9 笔记 (Notes) - Notebook System
+-- ============================================
+-- Supports two types: QUESTION (per-question jots) and GLOBAL (standalone notes)
+-- Folder hierarchy via parent_id self-reference
+
+DO $$ BEGIN
+    CREATE TYPE public.note_type AS ENUM ('QUESTION', 'GLOBAL');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS public.notes (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    type public.note_type NOT NULL DEFAULT 'GLOBAL',
+    is_folder BOOLEAN NOT NULL DEFAULT false,
+    parent_id UUID REFERENCES public.notes(id) ON DELETE SET NULL,
+    question_id UUID REFERENCES public.error_questions(id) ON DELETE SET NULL,
+    title TEXT,
+    content JSONB,
+    plain_text TEXT DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- [Perf] Composite index for list/search/folders queries filtering by user + type
+CREATE INDEX IF NOT EXISTS idx_notes_user_type ON public.notes(user_id, type);
+-- [Perf] Partial index for folders endpoint
+CREATE INDEX IF NOT EXISTS idx_notes_user_type_folder ON public.notes(user_id, type, is_folder) WHERE is_folder = true;
+-- [Perf] Index on question_id for Question Jot lookup
+CREATE INDEX IF NOT EXISTS idx_notes_question_id ON public.notes(question_id) WHERE question_id IS NOT NULL;
+-- [Perf] Index on parent_id for folder tree navigation
+CREATE INDEX IF NOT EXISTS idx_notes_parent_id ON public.notes(parent_id);
+-- [Perf] Composite index for cursor-based pagination with updated_at ordering
+CREATE INDEX IF NOT EXISTS idx_notes_user_updated ON public.notes(user_id, updated_at DESC);
+-- [Perf] GIN trigram index on plain_text for ILIKE search
+CREATE INDEX IF NOT EXISTS trgm_idx_notes_plain_text ON public.notes USING GIN (plain_text gin_trgm_ops);
+-- [Perf] GIN trigram index on title for ILIKE search
+CREATE INDEX IF NOT EXISTS trgm_idx_notes_title ON public.notes USING GIN (title gin_trgm_ops);
+
+CREATE TRIGGER trg_notes_updated BEFORE UPDATE ON public.notes FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;
+
+-- RLS: Notes are private (user can only see their own)
+CREATE POLICY "notes_isolation" ON public.notes FOR ALL TO authenticated
+USING (user_id = (SELECT auth.uid())) WITH CHECK (user_id = (SELECT auth.uid()));
+
+COMMENT ON TABLE public.notes IS 'User notes: Question Jots (QUESTION type) and Global Notes (GLOBAL type) with folder hierarchy';
+
+-- ============================================
+-- 2.10 笔记引用 (Note References) - Wiki Link Graph
+-- ============================================
+-- Stores directed links (Wiki Links) from notes to other notes or questions
+
+DO $$ BEGIN
+    CREATE TYPE public.ref_target_part AS ENUM ('content', 'explanation', 'answer');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+DO $$ BEGIN
+    CREATE TYPE public.ref_mode AS ENUM ('SNAPSHOT', 'LIVE');
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+CREATE TABLE IF NOT EXISTS public.note_references (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_note_id UUID NOT NULL REFERENCES public.notes(id) ON DELETE CASCADE,
+    ref_node_id UUID NOT NULL,
+    target_question_id UUID REFERENCES public.error_questions(id) ON DELETE CASCADE,
+    target_note_id UUID REFERENCES public.notes(id) ON DELETE CASCADE,
+    target_part public.ref_target_part,
+    target_anchor TEXT,
+    mode public.ref_mode NOT NULL DEFAULT 'LIVE',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    -- Deterministic upsert key: one ref_node_id per source note
+    CONSTRAINT uq_note_refs_source_node UNIQUE (source_note_id, ref_node_id)
+);
+
+-- [Perf] Index on source_note_id for JOIN
+CREATE INDEX IF NOT EXISTS idx_note_refs_source ON public.note_references(source_note_id);
+-- [Perf] Index on target_question_id for backlink lookup
+CREATE INDEX IF NOT EXISTS idx_note_refs_target_question ON public.note_references(target_question_id) WHERE target_question_id IS NOT NULL;
+-- [Perf] Index on target_note_id for backlink lookup
+CREATE INDEX IF NOT EXISTS idx_note_refs_target_note ON public.note_references(target_note_id) WHERE target_note_id IS NOT NULL;
+
+ALTER TABLE public.note_references ENABLE ROW LEVEL SECURITY;
+
+-- RLS: Users can manage refs from their own notes
+CREATE POLICY "note_refs_read" ON public.note_references FOR SELECT TO authenticated
+USING (EXISTS (SELECT 1 FROM public.notes WHERE id = source_note_id AND user_id = (SELECT auth.uid())));
+
+CREATE POLICY "note_refs_write" ON public.note_references FOR INSERT TO authenticated
+WITH CHECK (EXISTS (SELECT 1 FROM public.notes WHERE id = source_note_id AND user_id = (SELECT auth.uid())));
+
+CREATE POLICY "note_refs_delete" ON public.note_references FOR DELETE TO authenticated
+USING (EXISTS (SELECT 1 FROM public.notes WHERE id = source_note_id AND user_id = (SELECT auth.uid())));
+
+COMMENT ON TABLE public.note_references IS 'Wiki Link graph: directed references from notes to other notes or questions';
+
+-- ============================================
+-- 2.11 补充索引 (Additional Indexes for Existing Tables)
+-- ============================================
+
+-- [Perf] error_questions.subject_id: Used by new multi-subject IN() filter
+-- PostgreSQL does not auto-create indexes on FK columns
+CREATE INDEX IF NOT EXISTS idx_questions_subject_id ON public.error_questions(subject_id) WHERE subject_id IS NOT NULL;
+
+-- ============================================
 -- 5. Helper Views (Optimization)
 -- ============================================
 
